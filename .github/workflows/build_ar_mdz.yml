@@ -1,0 +1,382 @@
+name: Translate & Build Arabic MDZ+ data.unity3d
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_arabic_shaping:
+        description: 'Apply Arabic letter shaping + RTL reversal (set true for Unity without RTL plugin)'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      translate_unity_texts:
+        description: 'Also add Arabic wrapper strings (unity_texts.json)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: read
+
+jobs:
+  build_arabic:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Obtain data.unity3d
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f "data.unity3d" ]; then
+            echo "Found data.unity3d directly."
+          elif ls data_part*.zip 1>/dev/null 2>&1; then
+            for z in data_part*.zip; do
+              unzip -o "$z"
+            done
+            cat data.unity3d.part1 data.unity3d.part2 > data.unity3d
+          elif ls data.unity3d.part* 1>/dev/null 2>&1; then
+            cat data.unity3d.part1 data.unity3d.part2 > data.unity3d
+          else
+            gh release download --pattern "data.unity3d" --clobber
+          fi
+          ls -lh data.unity3d
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install UnityPy lz4 deep-translator
+
+      - name: Write Arabic shaping + translation + injection script
+        run: |
+          cat << 'PYEOF' > translate_and_inject.py
+          # -*- coding: utf-8 -*-
+          import os, re, json, time, zipfile
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          import UnityPy
+          from deep_translator import GoogleTranslator
+
+          APPLY_SHAPING = os.environ.get("APPLY_SHAPING", "true").lower() == "true"
+          print(f"=== MDZ+ Unity Arabic Builder (APPLY_SHAPING={APPLY_SHAPING}) ===")
+
+          # --- Pure-Python Arabic contextual reshaper + BiDi visual reorderer ---
+          FORMS = {
+              '\u0621': ('\uFE80', None, None, None),
+              '\u0622': ('\uFE81', '\uFE82', None, None),
+              '\u0623': ('\uFE83', '\uFE84', None, None),
+              '\u0624': ('\uFE85', '\uFE86', None, None),
+              '\u0625': ('\uFE87', '\uFE88', None, None),
+              '\u0626': ('\uFE89', '\uFE8A', '\uFE8B', '\uFE8C'),
+              '\u0627': ('\uFE8D', '\uFE8E', None, None),
+              '\u0628': ('\uFE8F', '\uFE90', '\uFE91', '\uFE92'),
+              '\u0629': ('\uFE93', '\uFE94', None, None),
+              '\u062A': ('\uFE95', '\uFE96', '\uFE97', '\uFE98'),
+              '\u062B': ('\uFE99', '\uFE9A', '\uFE9B', '\uFE9C'),
+              '\u062C': ('\uFE9D', '\uFE9E', '\uFE9F', '\uFEA0'),
+              '\u062D': ('\uFEA1', '\uFEA2', '\uFEA3', '\uFEA4'),
+              '\u062E': ('\uFEA5', '\uFEA6', '\uFEA7', '\uFEA8'),
+              '\u062F': ('\uFEA9', '\uFEAA', None, None),
+              '\u0630': ('\uFEAB', '\uFEAC', None, None),
+              '\u0631': ('\uFEAD', '\uFEAE', None, None),
+              '\u0632': ('\uFEAF', '\uFEB0', None, None),
+              '\u0633': ('\uFEB1', '\uFEB2', '\uFEB3', '\uFEB4'),
+              '\u0634': ('\uFEB5', '\uFEB6', '\uFEB7', '\uFEB8'),
+              '\u0635': ('\uFEB9', '\uFEBA', '\uFEBB', '\uFEBC'),
+              '\u0636': ('\uFEBD', '\uFEBE', '\uFEBF', '\uFEC0'),
+              '\u0637': ('\uFEC1', '\uFEC2', '\uFEC3', '\uFEC4'),
+              '\u0638': ('\uFEC5', '\uFEC6', '\uFEC7', '\uFEC8'),
+              '\u0639': ('\uFEC9', '\uFECA', '\uFECB', '\uFECC'),
+              '\u063A': ('\uFECD', '\uFECE', '\uFECF', '\uFED0'),
+              '\u0640': ('\u0640', '\u0640', '\u0640', '\u0640'),
+              '\u0641': ('\uFED1', '\uFED2', '\uFED3', '\uFED4'),
+              '\u0642': ('\uFED5', '\uFED6', '\uFED7', '\uFED8'),
+              '\u0643': ('\uFED9', '\uFEDA', '\uFEDB', '\uFEDC'),
+              '\u0644': ('\uFEDD', '\uFEDE', '\uFEDF', '\uFEE0'),
+              '\u0645': ('\uFEE1', '\uFEE2', '\uFEE3', '\uFEE4'),
+              '\u0646': ('\uFEE5', '\uFEE6', '\uFEE7', '\uFEE8'),
+              '\u0647': ('\uFEE9', '\uFEEA', '\uFEEB', '\uFEEC'),
+              '\u0648': ('\uFEED', '\uFEEE', None, None),
+              '\u0649': ('\uFEEF', '\uFEF0', None, None),
+              '\u064A': ('\uFEF1', '\uFEF2', '\uFEF3', '\uFEF4'),
+          }
+          LAM_ALEF = {
+              '\u0622': ('\uFEF5', '\uFEF6'),
+              '\u0623': ('\uFEF7', '\uFEF8'),
+              '\u0625': ('\uFEF9', '\uFEFA'),
+              '\u0627': ('\uFEFB', '\uFEFC'),
+          }
+          HARAKAT = set('\u064B\u064C\u064D\u064E\u064F\u0650\u0651\u0652\u0670')
+          MIRROR = {'(': ')', ')': '(', '[': ']', ']': '[', '{': '}', '}': '{', '<': '>', '>': '<'}
+          _AR_RE = re.compile(r'[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]')
+          _LTR_TOKEN_RE = re.compile(
+              r'(<[^>]+>|\{[0-9]+\}|%[0-9$]*[sdif]|[A-Za-z0-9_]+(?:[.\-/:+\']+[A-Za-z0-9_]+)*|\u16ED[0-9]+|[0-9]+(?:\.[0-9]+)?%?)'
+          )
+
+          def _cp(ch): return ch in FORMS and FORMS[ch][1] is not None
+          def _cn(ch): return ch in FORMS and FORMS[ch][2] is not None
+
+          def reshape(text):
+              chars = [c for c in text if c not in HARAKAT]
+              n = len(chars)
+              out = []
+              i = 0
+              while i < n:
+                  ch = chars[i]
+                  if ch == '\u0644' and i + 1 < n and chars[i + 1] in LAM_ALEF:
+                      jp = i > 0 and _cn(chars[i - 1])
+                      iso, fin = LAM_ALEF[chars[i + 1]]
+                      out.append(fin if jp else iso)
+                      i += 2
+                      continue
+                  if ch in FORMS:
+                      jp = i > 0 and _cn(chars[i - 1]) and _cp(ch)
+                      jn = i + 1 < n and _cp(chars[i + 1]) and _cn(ch)
+                      iso, fin, ini, med = FORMS[ch]
+                      if jp and jn and med: out.append(med)
+                      elif jp and fin: out.append(fin)
+                      elif jn and ini: out.append(ini)
+                      else: out.append(iso)
+                  else:
+                      out.append(ch)
+                  i += 1
+              return ''.join(out)
+
+          def reorder_line(line):
+              if not _AR_RE.search(line):
+                  return line
+              reshaped = reshape(line)
+              parts = _LTR_TOKEN_RE.split(reshaped)
+              chunks = []
+              for p in parts:
+                  if not p:
+                      continue
+                  if _LTR_TOKEN_RE.fullmatch(p):
+                      chunks.append(p)
+                  else:
+                      chunks.append(''.join(MIRROR.get(c, c) for c in reversed(p)))
+              chunks.reverse()
+              return ''.join(chunks)
+
+          def fix_arabic(text):
+              if not APPLY_SHAPING or not text or not _AR_RE.search(text):
+                  return text
+              return '\n'.join(reorder_line(ln) for ln in text.split('\n'))
+
+          # --- Translation helper with caching & placeholder protection ---
+          CACHE = {}
+          def protect_tokens(s):
+              tokens = []
+              def repl(m):
+                  idx = len(tokens)
+                  tokens.append(m.group(0))
+                  return f"ZZT{idx}ZZ"
+              # Protect XML entities, tags, format placeholders, game rune plus ᛭
+              pat = re.compile(r'(<[^>]+>|\{[0-9]+\}|%[0-9$]*[sdif]|&[a-zA-Z]+;|&#[0-9]+;|\u16ED[0-9]+)')
+              return pat.sub(repl, s), tokens
+
+          def restore_tokens(s, tokens):
+              for i, tok in enumerate(tokens):
+                  s = re.sub(rf'ZZT\s*{i}\s*ZZ', tok, s, flags=re.I)
+              return s
+
+          def is_divider_line(line):
+              stripped = line.strip()
+              if not stripped:
+                  return True
+              # Lines made only of dashes, combining stroke ̶, underscores, symbols
+              letters = re.findall(r'[A-Za-z]', stripped)
+              return len(letters) == 0
+
+          def translate_chunk(text):
+              key = text.strip()
+              if not key:
+                  return text
+              if key in CACHE:
+                  return CACHE[key]
+              # Preserve leading/trailing whitespace
+              lead = text[:len(text) - len(text.lstrip())]
+              trail = text[len(text.rstrip()):]
+              # Process line by line to preserve divider bars and exact layout
+              lines = key.split('\n')
+              out_lines = []
+              for ln in lines:
+                  if is_divider_line(ln):
+                      out_lines.append(ln)
+                      continue
+                  prot, toks = protect_tokens(ln)
+                  tr = prot
+                  for attempt in range(3):
+                      try:
+                          res = GoogleTranslator(source='en', target='ar').translate(prot)
+                          if res:
+                              tr = res
+                              break
+                      except Exception:
+                          time.sleep(0.6 * (attempt + 1))
+                  out_lines.append(restore_tokens(tr, toks))
+              result = lead + '\n'.join(out_lines) + trail
+              CACHE[key] = result
+              return result
+
+          def translate_unique(strings):
+              unique = []
+              seen = set()
+              for s in strings:
+                  k = s.strip()
+                  if k and k not in seen and re.search(r'[A-Za-z]', k):
+                      seen.add(k)
+                      unique.append(k)
+              print(f"  Translating {len(unique)} unique strings...")
+              done = 0
+              with ThreadPoolExecutor(max_workers=6) as ex:
+                  futs = {ex.submit(translate_chunk, u): u for u in unique}
+                  for f in as_completed(futs):
+                      u = futs[f]
+                      try:
+                          CACHE[u] = f.result()
+                      except Exception:
+                          CACHE[u] = u
+                      done += 1
+                      if done % 150 == 0 or done == len(unique):
+                          print(f"    progress: {done}/{len(unique)}")
+
+          # --- Load data.unity3d ---
+          TARGET_IDS = {
+              3271: ("l_eng_new.xml", "text"),
+              3297: ("l_eng_ui.xml", "text"),
+              3279: ("l_eng_items.xml", "item"),
+              3286: ("l_eng_log.xml", "text"),
+              3311: ("l_eng_logs.xml", "text"),
+              3299: ("npc_lines", "npc"),
+          }
+
+          os.makedirs("out_logical", exist_ok=True)
+          os.makedirs("out_shaped", exist_ok=True)
+          os.makedirs("build_out", exist_ok=True)
+
+          env = UnityPy.load("data.unity3d")
+
+          # Pass 1: collect all English strings from target TextAssets
+          raw_texts = {}
+          all_strings = []
+          for obj in env.objects:
+              if obj.type.name == "TextAsset" and obj.path_id in TARGET_IDS:
+                  data = obj.read()
+                  name, kind = TARGET_IDS[obj.path_id]
+                  s = data.m_Script
+                  if isinstance(s, (bytes, bytearray)):
+                      s = s.decode("utf-8", errors="replace")
+                  raw_texts[obj.path_id] = s
+                  if kind in ("text", "item"):
+                      for m in re.finditer(rf"<{kind}>\s*<id>.*?</id>\s*<name>(.*?)</name>\s*</{kind}>", s, flags=re.S):
+                          all_strings.append(m.group(1))
+                  elif kind == "npc":
+                      for ln in s.splitlines():
+                          st = ln.strip()
+                          if st and not st.startswith("#") and not st.startswith("["):
+                              for seg in st.split("=>"):
+                                  all_strings.append(seg.strip())
+
+          print(f"Total string slots collected: {len(all_strings)}")
+          translate_unique(all_strings)
+
+          # Helper to apply translation to XML / NPC text
+          def build_translated(s, kind, use_fix):
+              if kind in ("text", "item"):
+                  def repl(m):
+                      full = m.group(0)
+                      orig = m.group(1)
+                      k = orig.strip()
+                      if not k or not re.search(r'[A-Za-z]', k):
+                          return full
+                      tr = CACHE.get(k, orig)
+                      lead = orig[:len(orig) - len(orig.lstrip())]
+                      trail = orig[len(orig.rstrip()):]
+                      val = lead + (fix_arabic(tr) if use_fix else tr) + trail
+                      start, end = m.span(1)
+                      rel_s = start - m.start(0)
+                      rel_e = end - m.start(0)
+                      return full[:rel_s] + val + full[rel_e:]
+                  return re.sub(rf"<{kind}>\s*<id>.*?</id>\s*<name>(.*?)</name>\s*</{kind}>", repl, s, flags=re.S)
+              else:
+                  out_lns = []
+                  for ln in s.splitlines():
+                      st = ln.strip()
+                      if not st or st.startswith("#") or st.startswith("["):
+                          out_lns.append(ln)
+                          continue
+                      segs = [seg.strip() for seg in st.split("=>")]
+                      tr_segs = []
+                      for seg in segs:
+                          tr = CACHE.get(seg, seg)
+                          tr_segs.append(fix_arabic(tr) if use_fix else tr)
+                      out_lns.append(" => ".join(tr_segs))
+                  return "\n".join(out_lns) + "\n"
+
+          # Pass 2: inject translated strings into data.unity3d and save copies
+          injected_count = 0
+          for obj in env.objects:
+              if obj.type.name == "TextAsset" and obj.path_id in TARGET_IDS:
+                  name, kind = TARGET_IDS[obj.path_id]
+                  s = raw_texts[obj.path_id]
+                  logical = build_translated(s, kind, use_fix=False)
+                  shaped = build_translated(s, kind, use_fix=True)
+                  with open(os.path.join("out_logical", name), "w", encoding="utf-8") as f:
+                      f.write(logical)
+                  with open(os.path.join("out_shaped", name), "w", encoding="utf-8") as f:
+                      f.write(shaped)
+                  data = obj.read()
+                  data.m_Script = shaped if APPLY_SHAPING else logical
+                  data.save()
+                  injected_count += 1
+                  print(f"  Injected #{obj.path_id} ({name}) -> {len(data.m_Script):,} chars")
+
+          # Optional: if user placed arabic.ttf in repo root, replace Font #3728
+          if os.path.exists("arabic.ttf"):
+              for obj in env.objects:
+                  if obj.type.name == "Font" and obj.path_id == 3728:
+                      fd = obj.read()
+                      with open("arabic.ttf", "rb") as ff:
+                          fd.m_FontData = ff.read()
+                      fd.save()
+                      print("  Replaced Font #3728 with arabic.ttf!")
+
+          out_data = os.path.join("build_out", "data.unity3d")
+          with open(out_data, "wb") as f:
+              f.write(env.file.save(packer="lz4"))
+          print(f"Saved {out_data}: {os.path.getsize(out_data):,} bytes (injected {injected_count} TextAssets)")
+
+          # Zip translated XML/NPC files for inspection & manual polishing
+          with zipfile.ZipFile("build_out/translated_files.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+              for folder in ("out_logical", "out_shaped"):
+                  for fn in os.listdir(folder):
+                      zf.write(os.path.join(folder, fn), f"{folder}/{fn}")
+          PYEOF
+
+      - name: Run Arabic translation and injection
+        env:
+          APPLY_SHAPING: ${{ inputs.apply_arabic_shaping }}
+        run: python3 translate_and_inject.py
+
+      - name: Upload modified data.unity3d
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdz_data_unity3d_arabic
+          path: build_out/data.unity3d
+
+      - name: Upload translated text files (logical + shaped)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdz_translated_texts
+          path: build_out/translated_files.zip
