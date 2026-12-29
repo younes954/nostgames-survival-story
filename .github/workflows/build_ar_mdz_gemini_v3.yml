@@ -1,0 +1,525 @@
+name: MDZ+ Unity Fast Arabic Localization (Gemini AI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_arabic_shaping:
+        description: 'Apply Arabic letter shaping + RTL reversal (keep true - verified on Galaxy M32!)'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      gemini_model:
+        description: 'Primary Gemini model (auto-rotates to fallback on 429/404)'
+        required: false
+        default: 'gemini-3.5-flash-lite'
+        type: choice
+        options:
+          - 'gemini-3.5-flash-lite'
+          - 'gemini-3.8-flash'
+          - 'gemini-3.6-flash'
+
+permissions:
+  contents: read
+
+jobs:
+  localize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Obtain data.unity3d
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f "data.unity3d" ]; then
+            echo "Found data.unity3d directly."
+          elif ls data_part*.zip 1>/dev/null 2>&1; then
+            for z in data_part*.zip; do
+              unzip -o "$z"
+            done
+            cat data.unity3d.part1 data.unity3d.part2 > data.unity3d
+          elif ls data.unity3d.part* 1>/dev/null 2>&1; then
+            cat data.unity3d.part1 data.unity3d.part2 > data.unity3d
+          else
+            gh release download --pattern "data.unity3d" --clobber
+          fi
+          ls -lh data.unity3d
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install UnityPy, lz4, and requests
+        run: |
+          pip install --upgrade pip
+          pip install UnityPy lz4 requests
+
+      - name: Write upgraded Gemini localization & Arabic shaping engine
+        run: |
+          cat << 'PYEOF' > localize_mdz_gemini.py
+          # -*- coding: utf-8 -*-
+          import os, re, json, time, zipfile
+          import requests
+          import UnityPy
+
+          API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+          PRIMARY_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+          APPLY_SHAPING = os.environ.get("APPLY_SHAPING", "true").lower() == "true"
+
+          if not API_KEY:
+              raise RuntimeError("Missing GEMINI_API_KEY! Add it in Repo Settings -> Secrets and variables -> Actions.")
+
+          MODELS = [PRIMARY_MODEL] + [m for m in ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"] if m != PRIMARY_MODEL]
+          DEAD_MODELS = set()
+
+          SESSION = requests.Session()
+          SESSION.headers.update({
+              "Content-Type": "application/json",
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          })
+
+          print(f"=== MDZ+ Unity Arabic Localizer (Gemini AI v3) | models={MODELS} | shaping={APPLY_SHAPING} ===")
+
+          DEFAULT_GLOSSARY = {
+              "New Game": "لعبة جديدة",
+              "Continue": "متابعة",
+              "Settings": "الإعدادات",
+              "Options": "الخيارات",
+              "Achievements": "الإنجازات",
+              "Community": "المجتمع",
+              "Changelog": "سجل التحديثات",
+              "Log out": "تسجيل الخروج",
+              "Tutorial": "الشرح",
+              "Unlocks": "المكافآت",
+              "Character": "الشخصية",
+              "Credits": "صنّاع اللعبة",
+              "Saves": "الحفظ",
+              "Multiplayer": "اللعب الجماعي",
+              "Inventory": "الحقيبة",
+              "Health": "الصحة",
+              "Hunger": "الجوع",
+              "Thirst": "العطش",
+              "Warmth": "الدفء",
+              "Bleeding": "نزيف",
+              "Bandage": "ضمادة",
+              "Ammo": "ذخيرة",
+              "Mag": "مخزن",
+              "Clip": "مخزن",
+              "Craft": "صياغة",
+              "Loot": "غنائم",
+              "Canned Beans": "فاصوليا معلبة",
+              "Canned Tuna": "تونة معلبة",
+              "Tactical Bacon": "لحم معلب تكتيكي",
+              "Backpack": "حقيبة ظهر",
+              "Vest": "سترة",
+              "Helmet": "خوذة",
+              "Reload": "إعادة تلقيم",
+              "Fire": "إطلاق نار",
+              "Drop": "رمي",
+              "Equip": "تجهيز",
+              "Use": "استخدام",
+              "Eat": "أكل",
+              "Drink": "شرب",
+              "Cancel": "إلغاء",
+              "Confirm": "تأكيد",
+              "Save": "حفظ",
+              "Load": "تحميل",
+              "Exit": "خروج",
+              "Back": "رجوع",
+              "Language": "اللغة",
+              "English": "العربية",
+              "Novice": "مبتدئ",
+              "Regular": "عادي",
+              "Veteran": "مخضرم",
+          }
+
+          if os.path.exists("glossary.json"):
+              with open("glossary.json", "r", encoding="utf-8") as gf:
+                  user_gloss = json.load(gf)
+                  DEFAULT_GLOSSARY.update(user_gloss)
+              print(f"Loaded custom glossary.json ({len(user_gloss)} entries)")
+
+          OVERRIDES = {}
+          if os.path.exists("overrides.json"):
+              with open("overrides.json", "r", encoding="utf-8") as of:
+                  OVERRIDES = json.load(of)
+              print(f"Loaded overrides.json ({len(OVERRIDES)} entries)")
+
+          CACHE = {}
+          if os.path.exists("translation_cache.json"):
+              with open("translation_cache.json", "r", encoding="utf-8") as cf:
+                  CACHE = json.load(cf)
+              print(f"Loaded translation_cache.json ({len(CACHE)} cached entries)")
+
+          # --- Verified Pure-Python Arabic contextual reshaper + BiDi reorderer ---
+          FORMS = {
+              '\u0621': ('\uFE80', None, None, None),
+              '\u0622': ('\uFE81', '\uFE82', None, None),
+              '\u0623': ('\uFE83', '\uFE84', None, None),
+              '\u0624': ('\uFE85', '\uFE86', None, None),
+              '\u0625': ('\uFE87', '\uFE88', None, None),
+              '\u0626': ('\uFE89', '\uFE8A', '\uFE8B', '\uFE8C'),
+              '\u0627': ('\uFE8D', '\uFE8E', None, None),
+              '\u0628': ('\uFE8F', '\uFE90', '\uFE91', '\uFE92'),
+              '\u0629': ('\uFE93', '\uFE94', None, None),
+              '\u062A': ('\uFE95', '\uFE96', '\uFE97', '\uFE98'),
+              '\u062B': ('\uFE99', '\uFE9A', '\uFE9B', '\uFE9C'),
+              '\u062C': ('\uFE9D', '\uFE9E', '\uFE9F', '\uFEA0'),
+              '\u062D': ('\uFEA1', '\uFEA2', '\uFEA3', '\uFEA4'),
+              '\u062E': ('\uFEA5', '\uFEA6', '\uFEA7', '\uFEA8'),
+              '\u062F': ('\uFEA9', '\uFEAA', None, None),
+              '\u0630': ('\uFEAB', '\uFEAC', None, None),
+              '\u0631': ('\uFEAD', '\uFEAE', None, None),
+              '\u0632': ('\uFEAF', '\uFEB0', None, None),
+              '\u0633': ('\uFEB1', '\uFEB2', '\uFEB3', '\uFEB4'),
+              '\u0634': ('\uFEB5', '\uFEB6', '\uFEB7', '\uFEB8'),
+              '\u0635': ('\uFEB9', '\uFEBA', '\uFEBB', '\uFEBC'),
+              '\u0636': ('\uFEBD', '\uFEBE', '\uFEBF', '\uFEC0'),
+              '\u0637': ('\uFEC1', '\uFEC2', '\uFEC3', '\uFEC4'),
+              '\u0638': ('\uFEC5', '\uFEC6', '\uFEC7', '\uFEC8'),
+              '\u0639': ('\uFEC9', '\uFECA', '\uFECB', '\uFECC'),
+              '\u063A': ('\uFECD', '\uFECE', '\uFECF', '\uFED0'),
+              '\u0640': ('\u0640', '\u0640', '\u0640', '\u0640'),
+              '\u0641': ('\uFED1', '\uFED2', '\uFED3', '\uFED4'),
+              '\u0642': ('\uFED5', '\uFED6', '\uFED7', '\uFED8'),
+              '\u0643': ('\uFED9', '\uFEDA', '\uFEDB', '\uFEDC'),
+              '\u0644': ('\uFEDD', '\uFEDE', '\uFEDF', '\uFEE0'),
+              '\u0645': ('\uFEE1', '\uFEE2', '\uFEE3', '\uFEE4'),
+              '\u0646': ('\uFEE5', '\uFEE6', '\uFEE7', '\uFEE8'),
+              '\u0647': ('\uFEE9', '\uFEEA', '\uFEEB', '\uFEEC'),
+              '\u0648': ('\uFEED', '\uFEEE', None, None),
+              '\u0649': ('\uFEEF', '\uFEF0', None, None),
+              '\u064A': ('\uFEF1', '\uFEF2', '\uFEF3', '\uFEF4'),
+          }
+          LAM_ALEF = {
+              '\u0622': ('\uFEF5', '\uFEF6'),
+              '\u0623': ('\uFEF7', '\uFEF8'),
+              '\u0625': ('\uFEF9', '\uFEFA'),
+              '\u0627': ('\uFEFB', '\uFEFC'),
+          }
+          HARAKAT = set('\u064B\u064C\u064D\u064E\u064F\u0650\u0651\u0652\u0670')
+          MIRROR = {'(': ')', ')': '(', '[': ']', ']': '[', '{': '}', '}': '{', '<': '>', '>': '<'}
+          _AR_RE = re.compile(r'[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]')
+          _LTR_TOKEN_RE = re.compile(
+              r'(<[^>]+>|\{[0-9]+\}|%[0-9$]*[sdif]|[A-Za-z0-9_]+(?:[.\-/:+\']+[A-Za-z0-9_]+)*|\u16ED[0-9]+|[0-9]+(?:\.[0-9]+)?%?)'
+          )
+
+          def _cp(ch): return ch in FORMS and FORMS[ch][1] is not None
+          def _cn(ch): return ch in FORMS and FORMS[ch][2] is not None
+
+          def reshape(text):
+              chars = [c for c in text if c not in HARAKAT]
+              n = len(chars)
+              out = []
+              i = 0
+              while i < n:
+                  ch = chars[i]
+                  if ch == '\u0644' and i + 1 < n and chars[i + 1] in LAM_ALEF:
+                      jp = i > 0 and _cn(chars[i - 1])
+                      iso, fin = LAM_ALEF[chars[i + 1]]
+                      out.append(fin if jp else iso)
+                      i += 2
+                      continue
+                  if ch in FORMS:
+                      jp = i > 0 and _cn(chars[i - 1]) and _cp(ch)
+                      jn = i + 1 < n and _cp(chars[i + 1]) and _cn(ch)
+                      iso, fin, ini, med = FORMS[ch]
+                      if jp and jn and med: out.append(med)
+                      elif jp and fin: out.append(fin)
+                      elif jn and ini: out.append(ini)
+                      else: out.append(iso)
+                  else:
+                      out.append(ch)
+                  i += 1
+              return ''.join(out)
+
+          def reorder_line(line):
+              if not _AR_RE.search(line):
+                  return line
+              reshaped = reshape(line)
+              parts = _LTR_TOKEN_RE.split(reshaped)
+              chunks = []
+              for p in parts:
+                  if not p:
+                      continue
+                  if _LTR_TOKEN_RE.fullmatch(p):
+                      chunks.append(p)
+                  else:
+                      chunks.append(''.join(MIRROR.get(c, c) for c in reversed(p)))
+              chunks.reverse()
+              return ''.join(chunks)
+
+          def fix_arabic(text):
+              if not APPLY_SHAPING or not text or not _AR_RE.search(text):
+                  return text
+              return '\n'.join(reorder_line(ln) for ln in text.split('\n'))
+
+          GLOSSARY_TEXT = "\n".join(f"- {k} => {v}" for k, v in list(DEFAULT_GLOSSARY.items())[:45])
+          SYSTEM_PROMPT = (
+              "You are a professional Arabic video game localizer for 'Mini DAYZ+' (zombie survival game). "
+              "Translate each English value in the JSON object into natural, crisp, gamer-friendly Modern Standard Arabic.\n"
+              "RULES:\n"
+              "1. Output ONLY a valid JSON object with the exact same keys ('0','1',...). No markdown, no explanation.\n"
+              "2. Keep UI buttons/labels short and natural (never stiff or word-for-word literal).\n"
+              "3. Keep ALL weapon/caliber codes (AKM, M4, Mosin, SKS, 7.62mm, 9mm, RPG, UN, FPS) in English.\n"
+              "4. Preserve ALL placeholders ({0}, %s), newlines (\\n), XML tags, and symbols (᛭30, ̶) EXACTLY as given.\n"
+              "5. Follow this glossary consistently:\n" + GLOSSARY_TEXT
+          )
+
+          def extract_json_obj(text):
+              if not text:
+                  return {}
+              s = text.strip()
+              s = re.sub(r"^```(?:json)?\s*", "", s)
+              s = re.sub(r"\s*```$", "", s)
+              try:
+                  obj = json.loads(s)
+                  return obj if isinstance(obj, dict) else {}
+              except Exception:
+                  m = re.search(r"\{.*\}", s, flags=re.S)
+                  if m:
+                      try:
+                          obj = json.loads(m.group(0))
+                          return obj if isinstance(obj, dict) else {}
+                      except Exception:
+                          return {}
+              return {}
+
+          def call_gemini_batch(batch_dict, start_idx=0):
+              active_models = [m for m in MODELS if m not in DEAD_MODELS]
+              if not active_models:
+                  raise RuntimeError("All Gemini models returned fatal errors or exhausted quota!")
+
+              payload = {
+                  "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                  "contents": [{"parts": [{"text": json.dumps(batch_dict, ensure_ascii=False)}]}],
+                  "generationConfig": {
+                      "temperature": 0.2,
+                      "responseMimeType": "application/json"
+                  }
+              }
+
+              for attempt in range(len(active_models) * 2):
+                  active_models = [m for m in MODELS if m not in DEAD_MODELS]
+                  if not active_models:
+                      break
+                  model = active_models[(start_idx + attempt) % len(active_models)]
+                  url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={API_KEY}"
+                  try:
+                      resp = SESSION.post(url, json=payload, timeout=90)
+                      if resp.status_code == 200:
+                          data = resp.json()
+                          text = data["candidates"][0]["content"]["parts"][0].get("text", "")
+                          parsed = extract_json_obj(text)
+                          if parsed:
+                              return parsed, model
+                          print(f"    [{model}] Empty/invalid JSON, retrying...")
+                      else:
+                          err_body = resp.text[:250]
+                          print(f"    [{model}] HTTP {resp.status_code} (attempt {attempt+1}): {err_body}")
+                          if resp.status_code in (401, 403):
+                              raise RuntimeError(f"Gemini auth error HTTP {resp.status_code}: {err_body}")
+                          if resp.status_code == 404:
+                              DEAD_MODELS.add(model)
+                          elif resp.status_code == 429:
+                              time.sleep(8 * (attempt + 1))
+                          else:
+                              time.sleep(2)
+                  except RuntimeError:
+                      raise
+                  except Exception as e:
+                      print(f"    [{model}] Error (attempt {attempt+1}): {e}")
+                      time.sleep(2)
+              return {}, (MODELS[0])
+
+          def translate_chunk_with_split(chunk, bi, depth=0):
+              batch_dict = {str(i): txt for i, txt in enumerate(chunk)}
+              res, used_model = call_gemini_batch(batch_dict, start_idx=bi + depth)
+              hits = 0
+              missing = []
+              for i, orig in enumerate(chunk):
+                  tr = res.get(str(i))
+                  if isinstance(tr, str) and tr.strip():
+                      CACHE[orig] = tr
+                      hits += 1
+                  else:
+                      missing.append(orig)
+              if missing and len(chunk) > 2 and depth < 2:
+                  mid = len(missing) // 2
+                  translate_chunk_with_split(missing[:mid], bi, depth + 1)
+                  translate_chunk_with_split(missing[mid:], bi + 1, depth + 1)
+              else:
+                  for orig in missing:
+                      CACHE[orig] = orig
+              return hits, used_model
+
+          def translate_all_lines(all_strings, batch_size=45):
+              unique = []
+              seen = set()
+              for s in all_strings:
+                  k = s.strip()
+                  if not k or k in seen or not re.search(r'[A-Za-z]', k):
+                      continue
+                  if k in OVERRIDES:
+                      CACHE[k] = OVERRIDES[k]
+                      continue
+                  if k in DEFAULT_GLOSSARY:
+                      CACHE[k] = DEFAULT_GLOSSARY[k]
+                      continue
+                  if k in CACHE:
+                      continue
+                  seen.add(k)
+                  unique.append(k)
+
+              print(f"Unique strings to translate via Gemini: {len(unique)} (batch_size={batch_size})")
+              total_batches = (len(unique) + batch_size - 1) // batch_size
+              for bi in range(total_batches):
+                  chunk = unique[bi * batch_size : (bi + 1) * batch_size]
+                  hits, used_model = translate_chunk_with_split(chunk, bi)
+                  print(f"  Batch {bi+1}/{total_batches} [{used_model}]: {hits}/{len(chunk)} direct (+auto-retry splits)")
+                  time.sleep(2.5)
+
+          print("Running Gemini API pre-flight check...")
+          test_res, test_model = call_gemini_batch({"0": "Survive the night"})
+          if not test_res.get("0"):
+              raise RuntimeError("Pre-flight check returned empty response!")
+          print(f"Pre-flight OK [{test_model}]: 'Survive the night' -> '{test_res.get('0')}'")
+
+          TARGET_IDS = {
+              3271: ("l_eng_new.xml", "text"),
+              3297: ("l_eng_ui.xml", "text"),
+              3279: ("l_eng_items.xml", "item"),
+              3286: ("l_eng_log.xml", "text"),
+              3311: ("l_eng_logs.xml", "text"),
+              3299: ("npc_lines", "npc"),
+          }
+
+          os.makedirs("out_logical", exist_ok=True)
+          os.makedirs("out_shaped", exist_ok=True)
+          os.makedirs("build_out", exist_ok=True)
+
+          env = UnityPy.load("data.unity3d")
+
+          raw_texts = {}
+          all_strings = []
+          for obj in env.objects:
+              if obj.type.name == "TextAsset" and obj.path_id in TARGET_IDS:
+                  data = obj.read()
+                  name, kind = TARGET_IDS[obj.path_id]
+                  s = data.m_Script
+                  if isinstance(s, (bytes, bytearray)):
+                      s = s.decode("utf-8", errors="replace")
+                  raw_texts[obj.path_id] = s
+                  if kind in ("text", "item"):
+                      for m in re.finditer(rf"<{kind}>\s*<id>.*?</id>\s*<name>(.*?)</name>\s*</{kind}>", s, flags=re.S):
+                          all_strings.append(m.group(1))
+                  elif kind == "npc":
+                      for ln in s.splitlines():
+                          st = ln.strip()
+                          if st and not st.startswith("#") and not st.startswith("["):
+                              for seg in st.split("=>"):
+                                  all_strings.append(seg.strip())
+
+          short_list = [x for x in all_strings if len(x) <= 200]
+          long_list = [x for x in all_strings if len(x) > 200]
+          translate_all_lines(short_list, batch_size=45)
+          translate_all_lines(long_list, batch_size=12)
+
+          with open("build_out/translation_cache.json", "w", encoding="utf-8") as cf:
+              json.dump(CACHE, cf, ensure_ascii=False, indent=1)
+
+          def lookup(k):
+              if k in OVERRIDES:
+                  return OVERRIDES[k]
+              if k in DEFAULT_GLOSSARY:
+                  return DEFAULT_GLOSSARY[k]
+              return CACHE.get(k, k)
+
+          def build_translated(s, kind, use_fix):
+              if kind in ("text", "item"):
+                  def repl(m):
+                      full = m.group(0)
+                      orig = m.group(1)
+                      k = orig.strip()
+                      if not k or not re.search(r'[A-Za-z]', k):
+                          return full
+                      tr = lookup(k)
+                      lead = orig[:len(orig) - len(orig.lstrip())]
+                      trail = orig[len(orig.rstrip()):]
+                      val = lead + (fix_arabic(tr) if use_fix else tr) + trail
+                      start, end = m.span(1)
+                      rel_s = start - m.start(0)
+                      rel_e = end - m.start(0)
+                      return full[:rel_s] + val + full[rel_e:]
+                  return re.sub(rf"<{kind}>\s*<id>.*?</id>\s*<name>(.*?)</name>\s*</{kind}>", repl, s, flags=re.S)
+              else:
+                  out_lns = []
+                  for ln in s.splitlines():
+                      st = ln.strip()
+                      if not st or st.startswith("#") or st.startswith("["):
+                          out_lns.append(ln)
+                          continue
+                      segs = [seg.strip() for seg in st.split("=>")]
+                      tr_segs = [fix_arabic(lookup(seg)) if use_fix else lookup(seg) for seg in segs]
+                      out_lns.append(" => ".join(tr_segs))
+                  return "\n".join(out_lns) + "\n"
+
+          for obj in env.objects:
+              if obj.type.name == "TextAsset" and obj.path_id in TARGET_IDS:
+                  name, kind = TARGET_IDS[obj.path_id]
+                  s = raw_texts[obj.path_id]
+                  logical = build_translated(s, kind, use_fix=False)
+                  shaped = build_translated(s, kind, use_fix=True)
+                  with open(os.path.join("out_logical", name), "w", encoding="utf-8") as f:
+                      f.write(logical)
+                  with open(os.path.join("out_shaped", name), "w", encoding="utf-8") as f:
+                      f.write(shaped)
+                  data = obj.read()
+                  data.m_Script = shaped if APPLY_SHAPING else logical
+                  data.save()
+                  print(f"  Injected #{obj.path_id} ({name}) -> {len(data.m_Script):,} chars")
+
+          if os.path.exists("arabic.ttf"):
+              for obj in env.objects:
+                  if obj.type.name == "Font" and obj.path_id == 3728:
+                      fd = obj.read()
+                      with open("arabic.ttf", "rb") as ff:
+                          fd.m_FontData = ff.read()
+                      fd.save()
+                      print("  Replaced Font #3728 with arabic.ttf!")
+
+          out_data = os.path.join("build_out", "data.unity3d")
+          with open(out_data, "wb") as f:
+              f.write(env.file.save(packer="lz4"))
+          print(f"Saved {out_data}: {os.path.getsize(out_data):,} bytes")
+
+          with zipfile.ZipFile("build_out/translated_files.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+              zf.write("build_out/translation_cache.json", "translation_cache.json")
+              for folder in ("out_logical", "out_shaped"):
+                  for fn in os.listdir(folder):
+                      zf.write(os.path.join(folder, fn), f"{folder}/{fn}")
+          PYEOF
+
+      - name: Run Gemini Arabic localization and injection
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ inputs.gemini_model }}
+          APPLY_SHAPING: ${{ inputs.apply_arabic_shaping }}
+        run: python3 localize_mdz_gemini.py
+
+      - name: Upload modified data.unity3d
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdz_data_unity3d_arabic
+          path: build_out/data.unity3d
+
+      - name: Upload translated files and cache
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdz_translated_texts
+          path: build_out/translated_files.zip
