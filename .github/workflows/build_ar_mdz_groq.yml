@@ -12,7 +12,7 @@ on:
           - 'true'
           - 'false'
       primary_model:
-        description: 'Primary Groq model (auto-falls back to others if rate-limited)'
+        description: 'Primary Groq model (script round-robins across all 3 free models)'
         required: false
         default: 'openai/gpt-oss-120b'
         type: choice
@@ -54,16 +54,17 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install UnityPy and lz4
+      - name: Install UnityPy, lz4, and requests
         run: |
           pip install --upgrade pip
-          pip install UnityPy lz4
+          pip install UnityPy lz4 requests
 
       - name: Write Groq localization & Arabic shaping engine
         run: |
           cat << 'PYEOF' > localize_mdz_groq.py
           # -*- coding: utf-8 -*-
-          import os, re, json, time, zipfile, urllib.request, urllib.error
+          import os, re, json, time, zipfile
+          import requests
           import UnityPy
 
           API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
@@ -73,20 +74,35 @@ jobs:
           if not API_KEY:
               raise RuntimeError("Missing GROQ_API_KEY! Add it in Repo Settings -> Secrets and variables -> Actions.")
 
-          # Rotate across free-tier models (each has its own 100 RPD / 200K TPD bucket)
+          # Round-robin across all 3 free-tier models (3x combined RPM/RPD/TPD!)
           MODELS = [PRIMARY_MODEL] + [m for m in ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"] if m != PRIMARY_MODEL]
-          current_model_idx = 0
+          DEAD_MODELS = set()
 
-          print(f"=== MDZ+ Unity Arabic AI Localizer (Groq) | models={MODELS} | shaping={APPLY_SHAPING} ===")
+          SESSION = requests.Session()
+          SESSION.headers.update({
+              "Authorization": f"Bearer {API_KEY}",
+              "Content-Type": "application/json",
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "Accept": "application/json",
+          })
+
+          print(f"=== MDZ+ Unity Arabic AI Localizer (Groq Round-Robin) | models={MODELS} | shaping={APPLY_SHAPING} ===")
 
           DEFAULT_GLOSSARY = {
               "New Game": "لعبة جديدة",
               "Continue": "متابعة",
               "Settings": "الإعدادات",
+              "Options": "الخيارات",
               "Achievements": "الإنجازات",
               "Community": "المجتمع",
               "Changelog": "سجل التحديثات",
               "Log out": "تسجيل الخروج",
+              "Tutorial": "الشرح",
+              "Unlocks": "المكافآت",
+              "Character": "الشخصية",
+              "Credits": "صنّاع اللعبة",
+              "Saves": "الحفظ",
+              "Multiplayer": "اللعب الجماعي",
               "Inventory": "الحقيبة",
               "Health": "الصحة",
               "Hunger": "الجوع",
@@ -246,7 +262,7 @@ jobs:
                   return text
               return '\n'.join(reorder_line(ln) for ln in text.split('\n'))
 
-          # --- Groq OpenAI-compatible batch translator with automatic model rotation ---
+          # --- Groq API helper with round-robin + Cloudflare-safe requests.Session ---
           GLOSSARY_TEXT = "\n".join(f"- {k} => {v}" for k, v in list(DEFAULT_GLOSSARY.items())[:45])
           SYSTEM_PROMPT = (
               "You are a professional Arabic video game localizer. "
@@ -260,13 +276,15 @@ jobs:
               "5. Follow this terminology glossary consistently:\n" + GLOSSARY_TEXT
           )
 
-          def call_groq_batch(batch_dict):
-              global current_model_idx
+          def call_groq_batch(batch_dict, start_idx=0):
               url = "https://api.groq.com/openai/v1/chat/completions"
               user_msg = json.dumps(batch_dict, ensure_ascii=False)
+              active_models = [m for m in MODELS if m not in DEAD_MODELS]
+              if not active_models:
+                  raise RuntimeError("All Groq models returned fatal errors or exhausted daily quota!")
 
-              for attempt in range(len(MODELS) * 2):
-                  model = MODELS[current_model_idx % len(MODELS)]
+              for attempt in range(len(active_models) * 2):
+                  model = active_models[(start_idx + attempt) % len(active_models)]
                   payload = {
                       "model": model,
                       "temperature": 0.2,
@@ -276,46 +294,34 @@ jobs:
                           {"role": "user", "content": user_msg}
                       ]
                   }
-                  body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                  req = urllib.request.Request(
-                      url,
-                      data=body,
-                      headers={
-                          "Content-Type": "application/json",
-                          "Authorization": f"Bearer {API_KEY}",
-                      },
-                      method="POST"
-                  )
                   try:
-                      with urllib.request.urlopen(req, timeout=90) as resp:
-                          res = json.loads(resp.read().decode("utf-8"))
-                      content = res["choices"][0]["message"]["content"]
-                      parsed = json.loads(content)
-                      if isinstance(parsed, dict):
-                          return parsed, model
-                  except urllib.error.HTTPError as e:
-                      err_body = e.read().decode("utf-8", errors="ignore")[:220]
-                      print(f"    [{model}] HTTP {e.code} (attempt {attempt+1}): {err_body}")
-                      if e.code == 429:
-                          # Wait or rotate to next model's separate daily bucket
-                          retry_after = e.headers.get("retry-after")
+                      resp = SESSION.post(url, json=payload, timeout=90)
+                      if resp.status_code == 200:
+                          data = resp.json()
+                          content = data["choices"][0]["message"]["content"]
+                          parsed = json.loads(content)
+                          if isinstance(parsed, dict):
+                              return parsed, model
+                      err_body = resp.text[:250]
+                      print(f"    [{model}] HTTP {resp.status_code} (attempt {attempt+1}): {err_body}")
+                      if resp.status_code in (401, 403):
+                          raise RuntimeError(f"Groq authentication/Cloudflare error HTTP {resp.status_code}: {err_body}")
+                      if resp.status_code == 404:
+                          DEAD_MODELS.add(model)
+                      elif resp.status_code == 429:
                           if "day" in err_body.lower() or "rpd" in err_body.lower() or "tpd" in err_body.lower():
-                              current_model_idx += 1
-                              print(f"    Rotating to model: {MODELS[current_model_idx % len(MODELS)]}")
-                              time.sleep(2)
+                              DEAD_MODELS.add(model)
                           else:
-                              wait_s = int(float(retry_after)) + 1 if retry_after else 8
-                              time.sleep(min(wait_s, 30))
-                      elif e.code in (400, 404):
-                          # Model unavailable or JSON format unsupported -> rotate
-                          current_model_idx += 1
-                          time.sleep(1)
+                              ra = resp.headers.get("retry-after")
+                              time.sleep(min(int(float(ra)) + 1, 20) if ra else 6)
                       else:
-                          time.sleep(3)
+                          time.sleep(2)
+                  except RuntimeError:
+                      raise
                   except Exception as e:
                       print(f"    [{model}] Error (attempt {attempt+1}): {e}")
                       time.sleep(2)
-              return {}, MODELS[current_model_idx % len(MODELS)]
+              return {}, active_models[0]
 
           def translate_all_lines(all_strings, batch_size=45):
               unique = []
@@ -340,7 +346,7 @@ jobs:
               for bi in range(total_batches):
                   chunk = unique[bi * batch_size : (bi + 1) * batch_size]
                   batch_dict = {str(i): txt for i, txt in enumerate(chunk)}
-                  res, used_model = call_groq_batch(batch_dict)
+                  res, used_model = call_groq_batch(batch_dict, start_idx=bi)
                   hits = 0
                   for i, orig in enumerate(chunk):
                       tr = res.get(str(i))
@@ -350,8 +356,15 @@ jobs:
                       else:
                           CACHE[orig] = orig
                   print(f"  Batch {bi+1}/{total_batches} [{used_model}]: {hits}/{len(chunk)} translated")
-                  # Respect 10 RPM / 8K TPM free-tier ceiling smoothly
-                  time.sleep(6.2)
+                  # Combined 3-model round-robin allows ~2.2s pacing smoothly!
+                  time.sleep(2.2)
+
+          # Quick pre-flight API check so we fail fast in 2 seconds if key/model fails
+          print("Running Groq API pre-flight check...")
+          test_res, test_model = call_groq_batch({"0": "Survive the night"})
+          if not test_res.get("0"):
+              raise RuntimeError("Pre-flight check returned empty response!")
+          print(f"Pre-flight OK [{test_model}]: 'Survive the night' -> '{test_res.get('0')}'")
 
           # --- Load data.unity3d ---
           TARGET_IDS = {
@@ -389,7 +402,6 @@ jobs:
                               for seg in st.split("=>"):
                                   all_strings.append(seg.strip())
 
-          # Pack smartly within Groq's 8K TPM window
           short_list = [x for x in all_strings if len(x) <= 200]
           long_list = [x for x in all_strings if len(x) > 200]
           translate_all_lines(short_list, batch_size=45)
