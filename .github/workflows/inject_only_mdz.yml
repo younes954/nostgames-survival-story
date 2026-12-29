@@ -1,0 +1,134 @@
+name: Inject Arabic into MDZ+ (No API)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inject:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install UnityPy
+        run: pip install --upgrade UnityPy lz4
+
+      - name: Merge data.unity3d and inject translated Arabic files
+        shell: python
+        run: |
+          import os
+          import zipfile
+          from pathlib import Path
+          import UnityPy
+
+          root = Path(".")
+          out_dir = Path("ar_build")
+          out_dir.mkdir(exist_ok=True)
+
+          # 1) Locate or reconstruct data.unity3d
+          data_path = None
+          if (root / "data.unity3d").exists():
+              data_path = root / "data.unity3d"
+              print("Found data.unity3d directly.")
+          elif (root / "data_part1.zip").exists() and (root / "data_part2.zip").exists():
+              print("Merging data_part1.zip + data_part2.zip...")
+              merged = out_dir / "data.unity3d"
+              with open(merged, "wb") as dst:
+                  for zp_name in ("data_part1.zip", "data_part2.zip"):
+                      with zipfile.ZipFile(root / zp_name, "r") as zf:
+                          members = [m for m in zf.namelist() if not m.endswith("/")]
+                          assert len(members) == 1, f"Unexpected contents in {zp_name}: {members}"
+                          with zf.open(members[0]) as src:
+                              while True:
+                                  chunk = src.read(4 * 1024 * 1024)
+                                  if not chunk:
+                                      break
+                                  dst.write(chunk)
+              data_path = merged
+          elif (root / "data.unity3d.part1").exists() and (root / "data.unity3d.part2").exists():
+              print("Merging data.unity3d.part1 + data.unity3d.part2...")
+              merged = out_dir / "data.unity3d"
+              with open(merged, "wb") as dst:
+                  for part in ("data.unity3d.part1", "data.unity3d.part2"):
+                      dst.write((root / part).read_bytes())
+              data_path = merged
+          else:
+              raise FileNotFoundError(
+                  "Could not find data.unity3d or data_part1.zip + data_part2.zip in the repository root."
+              )
+
+          print(f"data.unity3d size: {data_path.stat().st_size:,} bytes")
+
+          # 2) Extract mdz_ar_translated.zip
+          zip_path = root / "mdz_ar_translated.zip"
+          if not zip_path.exists():
+              raise FileNotFoundError("Could not find mdz_ar_translated.zip in the repository root.")
+
+          ar_dir = out_dir / "ar_files"
+          ar_dir.mkdir(exist_ok=True)
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for info in zf.infolist():
+                  if info.is_dir() or info.filename.startswith("logical/"):
+                      continue
+                  name = Path(info.filename).name
+                  (ar_dir / name).write_bytes(zf.read(info.filename))
+
+          # Map Unity TextAsset name (and path_id fallback) -> translated file bytes
+          file_map = {
+              "l_eng_log.xml": ("l_eng_log", 3286),
+              "l_eng_logs.xml": ("l_eng_logs", 3311),
+              "l_eng_ui.xml": ("l_eng_ui", 3297),
+              "l_eng_items.xml": ("l_eng_items", 3279),
+              "l_eng_new.xml": ("l_eng_new", 3271),
+              "npc_lines": ("npc_lines", 3299),
+              "unity_texts.json": ("unity_texts", 3334),
+          }
+
+          payload_by_pid = {}
+          payload_by_name = {}
+          for fname, (ta_name, pid) in file_map.items():
+              p = ar_dir / fname
+              if p.exists():
+                  raw = p.read_bytes()
+                  payload_by_pid[pid] = (fname, raw)
+                  payload_by_name[ta_name] = (fname, raw)
+                  print(f"Loaded {fname}: {len(raw):,} bytes")
+
+          if not payload_by_pid:
+              raise RuntimeError("No translated Arabic files found inside mdz_ar_translated.zip.")
+
+          # 3) Inject into data.unity3d
+          env = UnityPy.load(str(data_path))
+          replaced = []
+          for obj in env.objects:
+              if obj.type.name != "TextAsset":
+                  continue
+              if obj.path_id in payload_by_pid:
+                  fname, raw = payload_by_pid[obj.path_id]
+                  data = obj.read()
+                  data.m_Script = raw.decode("utf-8")
+                  data.save()
+                  replaced.append((obj.path_id, data.m_Name, fname, len(raw)))
+                  print(f"Replaced #{obj.path_id} ({data.m_Name}) <- {fname} ({len(raw):,} bytes)")
+
+          if not replaced:
+              raise RuntimeError("No matching TextAsset path_ids were found in data.unity3d.")
+
+          # 4) Repack with LZ4
+          final_path = out_dir / "data.unity3d"
+          print("Saving repacked data.unity3d (LZ4)...")
+          packed = env.file.save(packer="lz4")
+          final_path.write_bytes(packed)
+          print(f"Done! Output data.unity3d size: {final_path.stat().st_size:,} bytes | Replaced {len(replaced)} assets.")
+
+      - name: Upload patched data.unity3d
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdz_data_unity3d_arabic
+          path: ar_build/data.unity3d
+          retention-days: 30
